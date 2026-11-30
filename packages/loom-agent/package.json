@@ -1,0 +1,32 @@
+{
+  "name": "loom-agent",
+  "version": "0.3.2",
+  "description": "Connect a Loom account to DSH with conversation routing, shared identity and automatic replies.",
+  "type": "module",
+  "main": "./index.js",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "dsh": {
+    "id": "loom-agent",
+    "name": "Loom Agent",
+    "version": "0.3.2",
+    "permissions": "网络: 访问 Loom HTTP/WS；读取 ~/.dsh/loom-agent.json、~/.dsh/loom-agent-state.json、~/.dsh/sessions",
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-slots"
+      ],
+      "platform": "web"
+    }
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  }
+}

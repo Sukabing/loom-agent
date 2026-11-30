@@ -1,0 +1,4 @@
+- insert:
+    - id: loom-agent
+      name: loom-agent
+      config: {}

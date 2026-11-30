@@ -1,0 +1,9 @@
+packages:
+  - 'packages/*'
+
+# 这几个包都是零运行时依赖的纯 ESM（loom-runner / loom-bridge / loom-agent 都不 import
+# 第三方包），workspace 只需要保证入口能被 node 直接解析。
+# 关掉 peer 自动安装，避免 pnpm 去网上找 @deepseek-ai/* —— 那些包由 dsh 自己的
+# profile node_modules 提供，不属于本仓库。
+nodeLinker: hoisted
+autoInstallPeers: false

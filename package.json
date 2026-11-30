@@ -1,0 +1,26 @@
+{
+  "name": "loom-dsh",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Loom 系列 DSH 插件的开发仓库：loom-bridge（工具集）/ loom-agent（常驻链路）/ loom-runner（一次性值班轮）+ loom-channel skill。",
+  "type": "module",
+  "license": "MIT",
+  "packageManager": "pnpm@11.22.0",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "scripts": {
+    "check": "./scripts/dev-check.sh",
+    "link": "./scripts/link-dev.sh",
+    "unlink": "./scripts/unlink-dev.sh",
+    "smoke": "./scripts/smoke-all.sh",
+    "smoke:bridge": "./packages/loom-bridge/smoke.sh",
+    "smoke:agent": "./packages/loom-agent/smoke.sh",
+    "pull": "./scripts/sync-from-live.sh",
+    "push": "./scripts/sync-to-live.sh",
+    "tools": "node scripts/fake-ctx.mjs bridge list"
+  },
+  "workspaces": [
+    "packages/*"
+  ]
+}

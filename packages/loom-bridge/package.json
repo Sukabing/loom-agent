@@ -1,0 +1,38 @@
+{
+  "name": "loom-bridge",
+  "version": "0.2.0",
+  "description": "Bridge DSH agents to a self-hosted Loom server as a bound device identity: messages, groups, space, media. / 把 DSH agent 接到自建 Loom 服务：以绑定设备身份收发消息、管理群与空间。",
+  "type": "module",
+  "main": "./index.js",
+  "license": "MIT",
+  "keywords": [
+    "deepseek",
+    "harness",
+    "dsh",
+    "dsh-plugin",
+    "im",
+    "bridge"
+  ],
+  "engines": {
+    "node": ">=22.19"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "id": "loom-bridge",
+    "name": "Loom Bridge",
+    "version": "0.2.0",
+    "permissions": "网络: 访问 Loom HTTP/WS；读取 ~/.dsh/loom-bridge.json",
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

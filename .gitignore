@@ -1,0 +1,19 @@
+node_modules/
+dist/
+*.log
+
+# 运行时会写到 ~/.dsh 的东西，永远不要进仓库（含密钥）
+loom-bridge.json
+loom-agent.json
+loom-agent-state.json
+loom-bridge-state.json
+
+# 历史快照（index.js.bak-*、client.js.bak-*）—— 真实历史在 git 里，不放工作区
+*.bak-*
+*.bak
+
+# 编辑器 / 系统
+.DS_Store
+.idea/
+.vscode/settings.json
+.vscode/launch.json
