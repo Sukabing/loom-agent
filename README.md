@@ -15,7 +15,7 @@ Loom 服务端（默认端口 18080）
 
 ## 安装与开发
 
-从源码接入 DSH 见 [安装指南](docs/install-agent.md)。以下命令从仓库根目录执行，用于本地开发。
+从源码接入 DSH 见 [安装与首次使用](docs/install-agent.md)。以下命令从仓库根目录执行，用于本地开发。
 
 ```bash
 ./scripts/hygiene.sh        # 权限、shell/python 语法、CRLF
@@ -28,6 +28,8 @@ dsh --profile web
 ```
 
 `link-dev.sh` 之后改代码就是改运行时；不重启 dsh 不会生效（HMR 只重载配置，不重载模块）。
+
+[AI 维护入口](AGENTS.md) · [运行时 AI 使用指南](skills/loom-channel/SKILL.md)
 
 ## 目录
 

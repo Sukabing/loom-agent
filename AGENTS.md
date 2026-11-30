@@ -3,6 +3,12 @@
 给 AI agent（和三个月后的自己）的守则。动手前先读完这页，再读
 `docs/architecture.md` 和 `docs/install-agent.md`。
 
+## 部署与联调
+
+遵循 [安装与首次使用](docs/install-agent.md)。部署到独立测试 profile，先用允许列表中的测试账号验证回复回到原会话，再验证未授权账号不会触发。运行中的 AI 遵循 [Loom 通道 Skill](skills/loom-channel/SKILL.md)，维护代码时按下文运行检查。
+
+执行宿主冒烟前准备只含测试 profile 的 `DSH_SMOKE_FIXTURE`，并指向相应的 `DSH_CLI`。把真实账号、会话、凭据和原始日志留在运行环境。
+
 ## 这是什么东西
 
 Loom 系列 DSH 插件的开发源，共三个包：
