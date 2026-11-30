@@ -50,6 +50,7 @@ jobs:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: loom-dsh-dist
@@ -58,6 +59,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ls -la dist
-          gh release create "${{ github.ref_name }}" dist/* \
+          set -euo pipefail
+          find dist -type f | sort
+          gh release create "${{ github.ref_name }}" $(find dist -type f | sort) \
             --generate-notes --title "${{ github.ref_name }}"
