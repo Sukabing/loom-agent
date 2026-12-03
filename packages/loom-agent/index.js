@@ -2081,145 +2081,6 @@ function createAgent({ config, ctx, log }) {
     return null
   }
 
-  // ─── life-core 那一轮也要能发出去（2026-11-28，issue #15）──────────
-  //
-  // dsh-life-core 的自我感知圈是它自己 followup 起的一轮，不是 Loom 来信。
-  // 于是 inboundReplies 里没有记录、replyFromTool 的 pending 分支进不去、
-  // completeOutboundParts 那两处补发也碰不到它 —— 圈里说的话一句都到不了 Loom。
-  // 2026-11-28 17:00 那圈「该去吃饭了」就是这么消失的。
-  //
-  // 这里盯一下绑定会话：认到触发那一轮的 user/message 是 dsh-life-core，
-  // 就把这一轮产出的正文发到唯一绑定的那条私聊。
-  // **临时方案**：长期更应该在统一出口层解决，所以只做最小可撤的一版。
-  const lifeCoreSeen = new Map() // sessionId -> { seq, pending }
-  const lifeCoreForwards = new Map() // 稳定回合键 -> 正在发送或已发送的 Promise
-  let stopLifeCoreWatch = null
-
-  function lifeEventSeq(session, event, fallback) {
-    if (Number.isSafeInteger(event?.seq) && event.seq >= 0) return event.seq
-    if (Number.isSafeInteger(fallback) && fallback >= 0) return fallback
-    const seq = Number(session?.seq)
-    return Number.isSafeInteger(seq) && seq > 0 ? seq - 1 : 0
-  }
-
-  function forwardLifeCoreTurn(session, sourceSeq, parts) {
-    if (st.stopped || !config.enabled || !session || !Number.isSafeInteger(sourceSeq)) return Promise.resolve(false)
-    const cid = resolveBoundPrivateCid(session)
-    if (!cid) {
-      log('life-core 那一轮没有唯一绑定的私聊，跳过')
-      return Promise.resolve(false)
-    }
-    const tasks = parts.flatMap(splitReply)
-    if (!tasks.length) return Promise.resolve(false)
-
-    // 事件监听和历史扫描可能同时看到同一回合。复用同一键，进程内合并请求，
-    // 服务端 client_msg_id 再负责跨重连/超时的幂等。
-    const turnKey = `life-${stableMessageId(session.id, sourceSeq)}`
-    const existing = lifeCoreForwards.get(turnKey)
-    if (existing) return existing
-
-    const request = requireOnlinePrivateCid(cid).then(() => {
-      if (st.stopped || !config.enabled || resolveBoundPrivateCid(session) !== cid) return false
-      return reply({
-        cid,
-        turnKey,
-        clientMsgId: turnKey,
-        text: parts.join('\n\n'),
-        tasks,
-      })
-    }).then((result) => {
-      const sent = result === true || result?.seq != null || result?.msgId != null || result?.deduped === true
-      if (!sent && lifeCoreForwards.get(turnKey) === request) lifeCoreForwards.delete(turnKey)
-      return sent
-    }).catch((error) => {
-      if (lifeCoreForwards.get(turnKey) === request) lifeCoreForwards.delete(turnKey)
-      log(`自唤醒正文转发失败 cid=${cid}：${describeError(error)}`)
-      return false
-    })
-    lifeCoreForwards.set(turnKey, request)
-    if (lifeCoreForwards.size > 1024) lifeCoreForwards.delete(lifeCoreForwards.keys().next().value)
-    return request
-  }
-
-  function scanLifeCoreTurn(agent) {
-    const session = agent?.session
-    if (!session) return
-    const sid = String(agent.id || agent.session?.id || '')
-    if (!sid) return
-    const now = Number(session.seq) || 0
-    const previous = lifeCoreSeen.get(sid)
-    if (previous === undefined) {
-      // 第一次看见只记位置，不把历史翻出来重发。
-      lifeCoreSeen.set(sid, { seq: now, pending: null })
-      return
-    }
-    const from = previous.seq
-    if (now <= from) return
-
-    let pending = previous.pending
-    const completed = []
-    for (let i = from; i < now; i++) {
-      const ev = session.eventAt?.(i) ?? session.events?.[i]
-      if (!ev) continue
-      if (ev.type === 'user/message') {
-        const kind = ev.data?.source?.kind
-        if (kind === 'dsh-life-core') {
-          pending = { sourceSeq: lifeEventSeq(session, ev, i), parts: [] }
-        } else if (kind === 'user' || kind === 'speak-up') {
-          // runtime-context、skill-catalog 等辅助输入不覆盖真实回合来源。
-          pending = null
-        }
-        continue
-      }
-      if (pending && ev.type === 'assistant/message') {
-        const t = (ev.data?.message?.content || [])
-          .filter((b) => b?.type === 'text')
-          .map((b) => b.text)
-          .join('\n')
-          .trim()
-        if (t) pending.parts.push(t)
-      }
-      if (ev.type === 'turn/end') {
-        const reason = ev.data?.reason?.kind
-        if (pending?.parts.length && (reason === 'completed' || reason === 'max-tokens')) completed.push(pending)
-        pending = null
-      }
-    }
-    lifeCoreSeen.set(sid, { seq: now, pending })
-    for (const turn of completed) void forwardLifeCoreTurn(session, turn.sourceSeq, turn.parts)
-  }
-
-  /** 盯住所有绑定了的会话。第一次跑只记位置。 */
-  function startLifeCoreWatch() {
-    const tick = () => {
-      try {
-        // 直接过一遍活着的 agent，别先拿 sessionId 去 findLiveAgent ——
-        // 2026-11-28 第一版就是卡在那儿：绑定里的 sessionId 和 agents 里的 id
-        // 写法不一定对得上，一 continue 就什么都没扫到。
-        const agents = ctx.get('agents')
-        const list = typeof agents?.list === 'function' ? agents.list() : []
-        for (const agent of list || []) {
-          if (!agent?.session) continue
-          scanLifeCoreTurn(agent)
-        }
-      } catch (e) {
-        log(`life-core 看守异常：${describeError(e)}`)
-      }
-    }
-    tick()
-    const timer = setInterval(tick, 15000)
-    timer.unref?.()
-    return () => clearInterval(timer)
-  }
-
-  // 插件卸载时由 bridge.stop() 清理定时器。
-  try {
-    stopLifeCoreWatch = startLifeCoreWatch()
-    log('life-core 看守已启动（每 15 秒看一眼绑定会话）')
-  } catch (e) {
-    log(`life-core 看守起不来：${describeError(e)}`)
-  }
-
   /** 宿主里正开着的会话 id 列表（给日志/排查用，不参与判定）。 */
   function liveSessionIds() {
     const agents = ctx.get('agents')
@@ -4712,7 +4573,8 @@ function createAgent({ config, ctx, log }) {
       // 排在真实输入后面 —— 不跳过的话，永远看不到 speak-up。
       // dsh-life-core 的自我感知圈也是"没人跟我说话、我自己开口"，
       // 跟 speak-up 同一种情形 —— 放宽到一起认。
-      const proactive = kind === 'speak-up' || kind === 'dsh-life-core'
+      const proactive = kind === 'speak-up' || (kind === 'dsh-life-core' && typeof ev.data.source.speak === 'boolean')
+      if (kind === 'subagent-settled') return false
       if (kind !== 'user' && !proactive) continue
       return proactive
     }
@@ -4736,32 +4598,18 @@ function createAgent({ config, ctx, log }) {
 
   function observeLifeTurn(session, event) {
     if (event.type === 'turn/start') {
-      lifeTurns.set(session, { sourceSeq: null, source: '', parts: [] })
-      return
-    }
-    const turn = lifeTurns.get(session)
-    if (!turn) return
-    if (event.type === 'user/message') {
-      const kind = event.data?.source?.kind
-      if (kind === 'user' || kind === 'speak-up' || kind === 'dsh-life-core') {
-        turn.source = kind
-        turn.sourceSeq = lifeEventSeq(session, event)
+      lifeTurns.set(session, {})
+    } else if (event.type === 'turn/end') {
+      lifeTurns.delete(session)
+    } else if (event.type === 'user/message' && lifeTurns.has(session)) {
+      const source = event.data?.source
+      // Life Core 的存在摘要与唤醒共用来源名。只有实际唤醒带 speak。
+      if (source?.kind === 'dsh-life-core' && typeof source.speak === 'boolean') {
+        lifeTurns.set(session, { source: source.kind, speak: source.speak, seq: event.seq })
+      } else if (source?.kind === 'user' || source?.kind === 'speak-up' || source?.kind === 'subagent-settled') {
+        lifeTurns.set(session, { source: source.kind })
       }
     }
-    if (event.type === 'assistant/message' && turn.source === 'dsh-life-core') {
-      const text = (event.data?.message?.content || [])
-        .filter((block) => block.type === 'text')
-        .map((block) => block.text)
-        .join('')
-      if (text.trim()) turn.parts.push(text)
-    }
-    if (event.type !== 'turn/end') return
-    // 只消费宿主新提交的回合。先移除记录，避免异步发送时再次消费同一轮。
-    lifeTurns.delete(session)
-    const reason = event.data?.reason?.kind
-    if (turn.source !== 'dsh-life-core' || turn.sourceSeq == null || !turn.parts.length ||
-        (reason !== 'completed' && reason !== 'max-tokens') || st.stopped || !config.enabled) return
-    void forwardLifeCoreTurn(session, turn.sourceSeq, turn.parts)
   }
 
   async function checkOutboundTarget(args, agent) {
@@ -4866,6 +4714,16 @@ function createAgent({ config, ctx, log }) {
     const text = String(args.text || '').trim()
     if (!text) throw new Error('回复正文为空')
     if (Array.from(text).length > REPLY_SEGMENT_CHARS) throw new Error('单条最多 600 字')
+    const lifeTurn = agent?.session && lifeTurns.get(agent.session)
+    if (lifeTurn?.source === 'dsh-life-core') {
+      if (!lifeTurn.speak) throw new Error('本轮未开放主动搭话')
+      if (!args.to && !args.cid) {
+        const cid = resolveBoundPrivateCid(agent.session)
+        if (!cid) throw new Error('主动消息缺少唯一绑定，已跳过')
+        args = { ...args, cid }
+      }
+    }
+    if (lifeTurn?.source === 'subagent-settled') args = resolveDelegatedDelivery(args, agent)
     if (!args.to && !args.cid) throw new Error('当前没有 Loom 来信，请指定 to 或 cid')
     let replyTo = 0
     if (args.replyTo !== undefined && args.replyTo !== null) {
@@ -4873,11 +4731,15 @@ function createAgent({ config, ctx, log }) {
       if (!Number.isSafeInteger(target) || target <= 0) throw new Error('replyTo 必须是正整数序号')
       replyTo = target
     }
-    const lifeTurn = agent?.session && lifeTurns.get(agent.session)
     const cid = await checkOutboundTarget(args, agent)
-    const result = await reply({ ...args, cid, text, replyTo })
-    if (lifeTurn?.source === 'dsh-life-core' && (result.seq != null || result.msgId != null || result.deduped)) {
-      lifeTurn.sent = true
+    const turnKey = lifeTurn?.source === 'dsh-life-core' && Number.isSafeInteger(lifeTurn.seq)
+      ? `life-${stableMessageId(agent.session.id, lifeTurn.seq)}`
+      : undefined
+    const result = await reply({ ...args, cid, text, replyTo, ...(turnKey ? { turnKey, clientMsgId: turnKey } : {}) })
+    if (lifeTurn?.source === 'dsh-life-core' && !result?.deduped && (result?.seq != null || result?.msgId != null)) {
+      try { globalThis.__dshLongingMarkInitiate?.({ channel: 'loom', via: 'life-core' }) } catch (error) {
+        log('记录 Longing 主动搭话失败：' + describeError(error))
+      }
     }
     return result
   }
@@ -4888,6 +4750,15 @@ function createAgent({ config, ctx, log }) {
    * 回合内目标固定成当前 Loom 会话 —— 不能让一轮来信把工作区里的文件
    * 顺手发到别的聊天去。回合外（操作员手动要求）才允许解析 to/cid。
    */
+  function resolveDelegatedDelivery(args, agent) {
+    if (args.to || args.cid) return args
+    const session = agent?.session
+    if (!session || session.header?.origin === 'subagent' || session.header?.delegationDepth) return args
+    const cid = resolveBoundPrivateCid(session)
+    if (!cid) throw new Error('子代理结果缺少唯一绑定的 Loom 私聊，请指定目标')
+    return { ...args, cid }
+  }
+
   async function mediaFromTool(args, agent) {
     if (isSpeakUpTurn(agent)) throw new Error('主动搭话只支持文字')
     const path = String(args.path || '').trim()
@@ -4900,6 +4771,7 @@ function createAgent({ config, ctx, log }) {
       if (args.to) throw new Error('本轮只能发给当前 Loom 会话，不需要 to')
       if (args.cid && String(args.cid) !== cid) throw new Error('本轮只能发给当前 Loom 会话')
     } else {
+      if (lifeTurns.get(agent?.session)?.source === 'subagent-settled') args = resolveDelegatedDelivery(args, agent)
       cid = await checkOutboundTarget(args, agent)
     }
     if (args.kind !== undefined && args.kind !== null) {
@@ -5177,10 +5049,6 @@ function createAgent({ config, ctx, log }) {
 
   function stop() {
     st.stopped = true
-    if (stopLifeCoreWatch) {
-      stopLifeCoreWatch()
-      stopLifeCoreWatch = null
-    }
     if (heartbeat) clearInterval(heartbeat)
     if (recycler) clearInterval(recycler)
     if (lagWatch) clearInterval(lagWatch)
@@ -6233,7 +6101,7 @@ export function apply(ctx, settings) {
 
   ctx.tools.register({
     name: 'loom_reply',
-    description: 'During a Loom turn, queue the next visible DSH response paragraph with empty arguments (optionally replyTo to quote a different earlier message). Write the paragraph first. Call once per paragraph. For a manual send outside a Loom turn, supply a destination and text.',
+    description: 'During a Loom turn, queue the next visible DSH response paragraph with empty arguments (optionally replyTo to quote a different earlier message). Write the paragraph first. Call once per paragraph. During a Life Core wake that allows proactive chat, call with text only to send one message to the bound private chat. In a background subagent completion turn, explicitly call with text to deliver a requested result to the uniquely bound private chat. Other manual sends require destination and text.',
     parameters: {
       type: 'object',
       properties: {
@@ -6277,13 +6145,13 @@ export function apply(ctx, settings) {
   ctx.tools.register({
     name: 'loom_media',
     description:
-      'Upload one local file and send it as a Loom image (kind 2) or file (kind 5) message. Use only when the user explicitly asks to send that picture or file. The path must be inside this conversation\'s bound workspace or the Loom attachment directory. Uploads first; a failed upload sends nothing.',
+      'Upload one local file and send it as a Loom image (kind 2) or file (kind 5) message. Use only when the user explicitly asks to send that picture or file. The path must be inside this conversation\'s bound workspace or the Loom attachment directory. For a requested image returned by a subagent, call loom_media in the parent with the local path and put the delivery note in text. Omit the destination when a unique private chat is bound. Uploads first; a failed upload sends nothing.',
     parameters: {
       type: 'object',
       properties: {
         path: { type: 'string', description: 'Absolute local file path (or ~/…).' },
-        to: { type: 'string', description: 'Peer account ID (preferred) or legacy alias, group short code, group number or "grp_N". Omit inside a Loom turn.' },
-        cid: { type: 'string', description: 'Conversation id. Omit inside a Loom turn.' },
+        to: { type: 'string', description: 'Peer account ID (preferred) or legacy alias, group short code, group number or "grp_N". Omit inside a Loom turn or a background subagent completion with a unique private-chat binding.' },
+        cid: { type: 'string', description: 'Conversation id. Omit inside a Loom turn or a background subagent completion with a unique private-chat binding.' },
         kind: { type: 'integer', enum: [2, 5], description: '2 image, 5 file. Inferred from the extension when omitted.' },
         text: { type: 'string', description: 'Optional caption sent with the attachment.' },
         replyTo: { type: 'integer', description: 'Optional Loom sequence number to quote.' },
