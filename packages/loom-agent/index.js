@@ -4601,11 +4601,18 @@ function createAgent({ config, ctx, log }) {
       lifeTurns.set(session, {})
     } else if (event.type === 'turn/end') {
       lifeTurns.delete(session)
+    } else if (event.type === 'assistant/message') {
+      const turn = lifeTurns.get(session)
+      if (turn?.source === 'dsh-life-core' && turn.speak) {
+        const text = (event.data?.message?.content ?? [])
+          .filter(block => block.type === 'text').map(block => block.text).join('')
+        if (text.trim()) turn.paragraphs.push(text.trim())
+      }
     } else if (event.type === 'user/message' && lifeTurns.has(session)) {
       const source = event.data?.source
       // Life Core 的存在摘要与唤醒共用来源名。只有实际唤醒带 speak。
       if (source?.kind === 'dsh-life-core' && typeof source.speak === 'boolean') {
-        lifeTurns.set(session, { source: source.kind, speak: source.speak, seq: event.seq })
+        lifeTurns.set(session, { source: source.kind, speak: source.speak, seq: event.seq, paragraphs: [] })
       } else if (source?.kind === 'user' || source?.kind === 'speak-up' || source?.kind === 'subagent-settled') {
         lifeTurns.set(session, { source: source.kind })
       }
@@ -4711,18 +4718,20 @@ function createAgent({ config, ctx, log }) {
       pending.tasks.push(text)
       return { queued: true, segment: pending.tasks.length }
     }
-    const text = String(args.text || '').trim()
-    if (!text) throw new Error('回复正文为空')
-    if (Array.from(text).length > REPLY_SEGMENT_CHARS) throw new Error('单条最多 600 字')
     const lifeTurn = agent?.session && lifeTurns.get(agent.session)
+    let text = String(args.text || '').trim()
     if (lifeTurn?.source === 'dsh-life-core') {
       if (!lifeTurn.speak) throw new Error('本轮未开放主动搭话')
+      if (text) throw new Error('请先在 DSH 写出要发的正文，再用 loom_reply({}) 发送同一段')
+      text = lifeTurn.paragraphs.at(-1) ?? ''
       if (!args.to && !args.cid) {
         const cid = resolveBoundPrivateCid(agent.session)
         if (!cid) throw new Error('主动消息缺少唯一绑定，已跳过')
         args = { ...args, cid }
       }
     }
+    if (!text) throw new Error('请先输出要发送的正文')
+    if (Array.from(text).length > REPLY_SEGMENT_CHARS) throw new Error('单条最多 600 字')
     if (lifeTurn?.source === 'subagent-settled') args = resolveDelegatedDelivery(args, agent)
     if (!args.to && !args.cid) throw new Error('当前没有 Loom 来信，请指定 to 或 cid')
     let replyTo = 0
@@ -4740,6 +4749,9 @@ function createAgent({ config, ctx, log }) {
       try { globalThis.__dshLongingMarkInitiate?.({ channel: 'loom', via: 'life-core' }) } catch (error) {
         log('记录 Longing 主动搭话失败：' + describeError(error))
       }
+    }
+    if (lifeTurn?.source === 'dsh-life-core' && (result?.deduped || result?.seq != null || result?.msgId != null)) {
+      return { ...result, finished: true }
     }
     return result
   }
@@ -6101,7 +6113,7 @@ export function apply(ctx, settings) {
 
   ctx.tools.register({
     name: 'loom_reply',
-    description: 'During a Loom turn, queue the next visible DSH response paragraph with empty arguments (optionally replyTo to quote a different earlier message). Write the paragraph first. Call once per paragraph. During a Life Core wake that allows proactive chat, call with text only to send one message to the bound private chat. In a background subagent completion turn, explicitly call with text to deliver a requested result to the uniquely bound private chat. Other manual sends require destination and text.',
+    description: 'During a Loom turn, queue the next visible DSH response paragraph with empty arguments (optionally replyTo to quote a different earlier message). Write the paragraph first. Call once per paragraph. During a Life Core wake that allows proactive chat, first write the exact DSH paragraph, then call loom_reply with empty arguments to send that paragraph to the bound private chat and end the turn. In a background subagent completion turn, explicitly call with text to deliver a requested result to the uniquely bound private chat. Other manual sends require destination and text.',
     parameters: {
       type: 'object',
       properties: {
