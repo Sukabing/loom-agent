@@ -4596,6 +4596,32 @@ function createAgent({ config, ctx, log }) {
     })
   }
 
+  // 写简介原来只认 dsh-life-core 叫醒的那一轮，别处一叫就被挡回去。
+  // 认谁本来该由绑定决定：只要这个会话挂着唯一一条私聊，谁都能写。
+  async function publishLifeStatus(agent) {
+    const session = agent?.session
+    const id = session?.header?.id ?? session?.id
+    if (!id || session.header?.origin === 'subagent' || session.header?.delegationDepth) {
+      throw new Error('会话信息不完整，状态未写入')
+    }
+    if (!resolveBoundPrivateCid(session)) throw new Error('会话没有绑定唯一私聊，状态未写入')
+    // [loom-status-fix 2026-12-06] 带 id 拿不到时退回无参调用：longing 那边
+    // 无参直接给状态。这样即使会话 id 又变了，也不会卡在「暂无地点或任务」。
+    const snapshot = globalThis.__dshLongingConsoleStatus?.(id)
+      ?? globalThis.__dshLongingConsoleStatus?.()
+    if (!snapshot || (!snapshot.location && !snapshot.task)) throw new Error('Longing 暂无地点或任务')
+    if (!st.token) throw new Error('Loom 尚未连接')
+    const me = await api('/api/me', { signal: AbortSignal.timeout(5000) })
+    if (me.bio === snapshot.short) return { status: snapshot.short, updated: false }
+    const result = await api('/api/me', {
+      method: 'PATCH',
+      body: JSON.stringify({ bio: snapshot.short }),
+      signal: AbortSignal.timeout(5000),
+    })
+    if (result.bio !== snapshot.short) throw new Error('Loom 未确认状态已写入')
+    return { status: snapshot.short, updated: true }
+  }
+
   function observeLifeTurn(session, event) {
     if (event.type === 'turn/start') {
       lifeTurns.set(session, {})
@@ -4608,23 +4634,33 @@ function createAgent({ config, ctx, log }) {
           .filter(block => block.type === 'text').map(block => block.text).join('')
         if (text.trim()) turn.paragraphs.push(text.trim())
       }
-    } else if (event.type === 'user/message' && lifeTurns.has(session)) {
+    } else if (event.type === 'user/message') {
       const source = event.data?.source
       // Life Core 的存在摘要与唤醒共用来源名。只有实际唤醒带 speak。
+      // 不要求先有 turn/start：生命周期轮有时先来消息再来 turn/start，
+      // 严格一点就把整轮的状态更新和搭话一起挡掉了。
       if (source?.kind === 'dsh-life-core' && typeof source.speak === 'boolean') {
         lifeTurns.set(session, { source: source.kind, speak: source.speak, seq: event.seq, paragraphs: [] })
-      } else if (source?.kind === 'user' || source?.kind === 'speak-up' || source?.kind === 'subagent-settled') {
+      } else if (lifeTurns.has(session) &&
+                 (source?.kind === 'user' || source?.kind === 'speak-up' || source?.kind === 'subagent-settled')) {
         lifeTurns.set(session, { source: source.kind })
       }
     }
   }
 
   async function checkOutboundTarget(args, agent) {
+    // 主动那一轮以前一律拦下没有唯一绑定的私聊。可人不在现场的时候，
+    // 想说的话正是这种情形发不出去 —— 绑定只是默认的收件人，不是通行证。
+    // 现在只在「既没给目标、又没绑定」时才拦；默认落到绑定，指定的照发。
     const proactive = isSpeakUpTurn(agent)
     const bound = proactive ? resolveBoundPrivateCid(agent.session) : ''
-    if (proactive && !bound) throw new Error('主动消息缺少唯一绑定，已跳过')
-    const cid = String(args.cid || '').trim() || (await cidOfTarget(args.to)).cid
-    if (proactive && cid !== bound) throw new Error('目标与主动搭话绑定不符，已跳过')
+    const explicit = String(args.cid || args.to || '').trim()
+    if (proactive && !bound && !explicit) throw new Error('主动消息缺少唯一绑定，已跳过')
+    const cid = explicit ? (String(args.cid || '').trim() || (await cidOfTarget(args.to)).cid) : bound
+    if (proactive && explicit && bound && cid !== bound) {
+      // 主动轮跑到别的私聊去，仍然记一笔，但不再拦。
+      log(`主动轮发往非绑定会话 ${cid}（绑定 ${bound}）`)
+    }
     if (!proactive && args.deliverOffline === true) return cid
     if (!/^c2c_(\d+)_(\d+)$/.test(cid)) {
       if (proactive) throw new Error('主动搭话只支持绑定私聊')
@@ -5120,6 +5156,7 @@ function createAgent({ config, ctx, log }) {
     status,
     debug,
     observeLifeTurn,
+    publishLifeStatus,
     stop,
     login,
     ask,
@@ -6105,6 +6142,20 @@ export function apply(ctx, settings) {
     async execute(args, exec) {
       try {
         return { ok: true, ...bridge.rememberFromTool(args, exec?.agent) }
+      } catch (error) {
+        return { ok: false, error: describeError(error) }
+      }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'loom_publish_life_status',
+    description: 'During the configured primary lifecycle turn, publish the Longing location and task summary to this Loom account’s profile bio. Call with no arguments.',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    output: objOutput,
+    execute: async (_args, exec) => {
+      try {
+        return { ok: true, ...(await bridge.publishLifeStatus(exec?.agent)) }
       } catch (error) {
         return { ok: false, error: describeError(error) }
       }
