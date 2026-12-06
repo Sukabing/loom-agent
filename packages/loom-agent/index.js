@@ -4308,6 +4308,8 @@ function createAgent({ config, ctx, log }) {
     const quoteSeq = Number(replyTo)
     const quoted = Number.isSafeInteger(quoteSeq) && quoteSeq > 0 ? quoteSeq : 0
     let ack
+    let sawFresh = false
+    let sawReplay = false
     for (const [index, part] of parts.entries()) {
       if (index > 0) await new Promise((resolve) => setTimeout(resolve, 2000 + Math.random() * 6000))
       const content = isGroup
@@ -4318,6 +4320,15 @@ function createAgent({ config, ctx, log }) {
           : part
       const partId = clientMsgId && index > 0 ? `${clientMsgId}-part-${index + 1}` : clientMsgId
       ack = await sendMessage({ cid: target, content, clientMsgId: partId })
+      // 服务端按 client_msg_id 幂等去重时回的是旧消息的 ack：created_at 远早于本次发送
+      // 就是重放，没有新增消息（2026-12-06，防重放被记成一次新的主动搭话）。
+      const ackAt = Number(ack?.created_at) || 0
+      if (ackAt > 0 && Date.now() - ackAt > 30_000) {
+        sawReplay = true
+        log(`发送被服务端幂等去重（未新增消息）：${target}`)
+      } else {
+        sawFresh = true
+      }
     }
     lastSent.set(fingerprint, { at: Date.now(), ack })
     st.lastReplyAt = Date.now() // 宿主内投递靠它对账（见 runBoundInProcess）
@@ -4333,6 +4344,8 @@ function createAgent({ config, ctx, log }) {
       seq: ack?.seq ?? null,
       msgId: ack?.id ?? ack?.msg_id ?? null,
       replyTo: quoted || null,
+      // 全部分段都是服务端重放（无一新增）时按去重处理，调用方不要重复计数。
+      ...(sawReplay && !sawFresh ? { deduped: true } : {}),
     }
   }
 
@@ -4795,6 +4808,8 @@ function createAgent({ config, ctx, log }) {
       try { globalThis.__dshLongingMarkInitiate?.({ channel: 'loom', via: 'life-core' }) } catch (error) {
         log('记录 Longing 主动搭话失败：' + describeError(error))
       }
+      // 这句日志2026-11下旬随发送链路改版丢了，后来排查只能靠猜（2026-12-06补回）。
+      log('主动搭话已发出 cid=' + cid + ' seq=' + (result.seq ?? '') + '（' + String(text).length + ' 字）')
     }
     if (lifeTurn?.source === 'dsh-life-core' && (result?.deduped || result?.seq != null || result?.msgId != null)) {
       return { ...result, finished: true }
