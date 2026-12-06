@@ -4626,7 +4626,17 @@ function createAgent({ config, ctx, log }) {
     if (event.type === 'turn/start') {
       lifeTurns.set(session, {})
     } else if (event.type === 'turn/end') {
+      const turn = lifeTurns.get(session)
       lifeTurns.delete(session)
+      // 感知圈整轮结束时顺手同步简介（2026-12-06）：此前全靠模型在圈内自觉调
+      // loom_publish_life_status，普通轮次不调、圈与圈之间简介就停在旧短串上，
+      // 看起来像「推不上」。条件与工具面一致：只认带 speak 布尔标记的真唤醒轮；
+      // 失败只记日志，不反噬本轮（publishLifeStatus 本身已做 bio 未变则跳过）。
+      if (turn?.source === 'dsh-life-core' && typeof turn.speak === 'boolean') {
+        publishLifeStatus({ session })
+          .then((r) => { if (r.updated) log('已更新 Loom 简介：' + r.status) })
+          .catch((error) => log('更新 Loom 简介失败（已吞）: ' + describeError(error)))
+      }
     } else if (event.type === 'assistant/message') {
       const turn = lifeTurns.get(session)
       if (turn?.source === 'dsh-life-core' && turn.speak) {
