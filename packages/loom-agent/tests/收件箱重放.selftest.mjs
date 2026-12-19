@@ -655,6 +655,37 @@ const batchQuoteSends = JSON.parse((batchQuoteChild.stdout.match(/CHILD_SENDS (.
 check('回复帧引用批次里的原消息',
   JSON.parse(batchQuoteSends[0]?.content || '{}').reply_to === 149, JSON.stringify(batchQuoteSends))
 
+console.log('\n场景 16：超过 1 天没投递成功的收件箱消息被取消投递')
+resetCursor({ grp_1: 159 })
+clearLock()
+writeFileSync(join(HOME, 'loom-agent-inbox.json'), JSON.stringify({
+  pending: [
+    {
+      cid: 'grp_1', msgId: 151, seq: 151, text: '过期一天的旧消息', fromAlias: 'zqnf', fromUid: 9, isGroup: true,
+      attempts: 0, replyKey: 'loomagent-stale-key', queuedAt: Date.now() - 25 * 60 * 60 * 1000,
+    },
+    {
+      cid: 'grp_1', msgId: 152, seq: 152, text: '还新鲜的留言', fromAlias: 'zqnf', fromUid: 9, isGroup: true,
+      attempts: 0, replyKey: 'loomagent-fresh-key', queuedAt: Date.now() - 60 * 1000,
+    },
+  ],
+  done: [],
+}, null, 2))
+const beforeStale = dshCalls().length
+const staleChild = spawnSync(process.execPath, [join(import.meta.dirname, '重放子进程.mjs')], {
+  env: { ...process.env, DSH_HOME: HOME, LOOM_TEST_WORKSPACE: WS_DIR, LOOM_FAKE_LOG: FAKE_LOG, LOOM_TEST_EXPECTED_SENDS: '1' },
+  timeout: 30000, encoding: 'utf8',
+})
+const staleCalls = dshCalls().slice(beforeStale)
+check('过期消息没投给 DSH，只投了新鲜的',
+  staleChild.status === 0 && staleCalls.length === 1 && staleCalls[0].original.includes('还新鲜的留言'),
+  JSON.stringify(staleCalls.map((c) => c.original)))
+const inboxStale = JSON.parse(readFileSync(join(HOME, 'loom-agent-inbox.json'), 'utf8'))
+check('过期项移出 pending 并记进 done',
+  inboxStale.pending.length === 0 && inboxStale.done.includes('grp_1:151'),
+  JSON.stringify({ pending: inboxStale.pending, done: inboxStale.done }))
+check('日志写明取消投递', readLog().includes('超过 1 天没投递成功，取消投递'), readLog().split('\n').slice(-5).join(' | '))
+
 setWaitSeconds(3)
 
 console.log(fails === 0 ? '\n全部通过' : `\n失败 ${fails} 项`)

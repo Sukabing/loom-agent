@@ -2154,6 +2154,8 @@ function createAgent({ config, ctx, log }) {
   for (const key of inbox.done) remember(key)
   for (const item of inbox.pending) {
     delete item.needsPersist
+    // 老版本的收件箱没有排队时间：从这次启动开始算存活，别让它一加载就过期。
+    if (!Number.isFinite(Number(item.queuedAt))) item.queuedAt = Date.now()
     for (const id of item.msgIds || [item.msgId]) {
       if (id != null) remember(`${item.cid}:${id}`)
     }
@@ -2260,6 +2262,30 @@ function createAgent({ config, ctx, log }) {
     inbox.done.push(key)
     if (inbox.done.length > 1000) inbox.done = inbox.done.slice(-1000)
     persistInbox()
+  }
+
+  // 收件箱消息的存活上限：超过 1 天还没投递成功就取消投递。
+  // 不设的话，中枢塔重启后会把很久以前的旧消息反复重放（没有活会话就
+  // 一直失败重试，日志和收件箱都留着一条永远投不出去的记录）。
+  const INBOX_MAX_AGE_MS = 24 * 60 * 60 * 1000
+
+  /** 把超过存活上限还没投递成功的 pending 移走，记进 done 免得补拉时又投一次。 */
+  function expireStaleInbox(now = Date.now()) {
+    if (inbox.pending.length === 0) return false
+    const stale = inbox.pending.filter((item) => {
+      const queuedAt = Number(item.queuedAt)
+      return Number.isFinite(queuedAt) && now - queuedAt >= INBOX_MAX_AGE_MS
+    })
+    if (stale.length === 0) return false
+    for (const item of stale) {
+      const key = inboxKey({ ...item, cid: item.cid })
+      inbox.done.push(key)
+      log(`收件箱：${key} 超过 1 天没投递成功，取消投递`)
+    }
+    if (inbox.done.length > 1000) inbox.done = inbox.done.slice(-1000)
+    inbox.pending = inbox.pending.filter((item) => !stale.includes(item))
+    persistInbox()
+    return true
   }
 
   // ── 分段输入等待 ──────────────────────────────────────────
@@ -2627,7 +2653,7 @@ function createAgent({ config, ctx, log }) {
       job.replyKey = job.replyKey || `loomagent-${randomUUID()}`
       // 入队和落盘用同一个对象：失败时 attempts 才改在 pending 上，
       // 不会被 promotePending 当成没跑过的任务反复热重试。
-      existing = { ...job, cid, attempts: 0 }
+      existing = { ...job, cid, attempts: 0, queuedAt: Date.now() }
       inbox.pending.push(existing)
       if (process.env.LOOM_TEST_FAIL_PENDING_ONCE === '1' && !globalThis.__loomPendingFailedOnce) {
         globalThis.__loomPendingFailedOnce = true
@@ -2666,6 +2692,7 @@ function createAgent({ config, ctx, log }) {
 
   /** 队列腾出空位后，把落盘里同会话、还没排队的任务接上。 */
   function promotePending(lane) {
+    expireStaleInbox()
     let added = 0
     for (const item of [...inbox.pending]) {
       if (String(item.cid || '') !== lane.cid) continue
@@ -2684,6 +2711,7 @@ function createAgent({ config, ctx, log }) {
 
   /** 把上次没跑完的消息重新排进队列。 */
   function replayInbox() {
+    expireStaleInbox()
     if (inbox.pending.length === 0) return
     const items = [...inbox.pending]
     log(`收件箱里有 ${items.length} 条未投递，开始重放`)
@@ -4979,6 +5007,7 @@ function createAgent({ config, ctx, log }) {
   let lagWatch = null
   /** 补拉定时器：推送偶尔会漏（半开连接、宿主挂起），靠它兜底 */
   let catchUpTimer = null
+  let inboxSweeper = null
   let catchingUp = false
 
   function startMaintenance() {
@@ -5045,6 +5074,13 @@ function createAgent({ config, ctx, log }) {
         })
     }, 90000)
     catchUpTimer.unref?.()
+
+    // 收件箱过期清理：pending 超过 1 天没投递成功就取消投递。
+    inboxSweeper = setInterval(() => {
+      if (st.stopped) return
+      expireStaleInbox()
+    }, 600000)
+    inboxSweeper.unref?.()
   }
 
   function stop() {
@@ -5053,6 +5089,7 @@ function createAgent({ config, ctx, log }) {
     if (recycler) clearInterval(recycler)
     if (lagWatch) clearInterval(lagWatch)
     if (catchUpTimer) clearInterval(catchUpTimer)
+    if (inboxSweeper) clearInterval(inboxSweeper)
     if (persistRetryTimer) clearTimeout(persistRetryTimer)
     for (const batch of [...openBatches.values(), ...sealedBatches.values()]) {
       if (batch.timer) clearTimeout(batch.timer)
